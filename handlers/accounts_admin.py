@@ -343,17 +343,18 @@ async def import_plain(c: CallbackQuery, state: FSMContext):
     session_path = data.get("import_session_path")
     if not session_path or not Path(session_path).exists():
         return await c.answer("Файл .session не найден, пришлите его заново.", show_alert=True)
+    # Telegram отвечает на callback-запрос с таймаутом в несколько секунд, а подключение
+    # к Telethon может занять до 25 секунд — поэтому отвечаем немедленно, не дожидаясь
+    # результата импорта (иначе Telegram вернёт "query is too old").
+    await c.answer("Проверяю аккаунт…")
     importer = SessionImporter(app.db, app.client_pool_service, c.from_user.id)
     try:
         acc_id = await importer.import_session_file(Path(session_path), data.get("import_label"))
     except (SessionImportError, SessionCryptoError) as exc:
-        await c.answer()
         return await c.message.answer(f"Импорт не удался: {exc}")
     except Exception:
         log.exception("Ошибка импорта сессии")
-        await c.answer()
         return await c.message.answer("Импорт не удался из-за внутренней ошибки.")
-    await c.answer()
     await finish_import(c.message, state, acc_id, "session (.env API_ID/API_HASH)")
 
 

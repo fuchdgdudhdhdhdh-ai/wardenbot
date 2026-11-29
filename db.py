@@ -345,7 +345,7 @@ class DB:
             user = await cur.fetchone()
             if not user or user["current_link_id"] is not None:
                 return None
-            cur = await conn.execute("SELECT id,url FROM links WHERE offer_id=? AND assigned_user IS NULL AND active=1 ORDER BY id LIMIT 1", (offer_id,))
+            cur = await conn.execute("SELECT id,url,offer_id FROM links WHERE offer_id=? AND assigned_user IS NULL AND active=1 ORDER BY id LIMIT 1", (offer_id,))
             link = await cur.fetchone()
             if not link:
                 return None

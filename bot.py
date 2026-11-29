@@ -215,6 +215,11 @@ async def pending_without_invoice(uid):
     return await db.one("""SELECT * FROM payout_requests WHERE user_id=? AND status='pending'
                            AND (invoice IS NULL OR invoice='') ORDER BY id DESC LIMIT 1""", (uid,))
 
+async def link_position(link):
+    """Порядковый номер ссылки внутри её oффepa (1,2,3…), а не её сквозной id в таблице links."""
+    row = await db.one("SELECT COUNT(*) n FROM links WHERE offer_id=? AND id<=?", (link["offer_id"], link["id"]))
+    return row["n"]
+
 def is_member(m):
     if m.status in (ChatMemberStatus.MEMBER, ChatMemberStatus.ADMINISTRATOR, ChatMemberStatus.CREATOR):
         return True
@@ -354,8 +359,16 @@ async def home(c: CallbackQuery, state: FSMContext):
     u = await user_row(c.from_user.id)
     if not u or not await member_ok(c.from_user.id):
         await edit_panel(c, "Сначала вступите в команду: " + INVITE)
-    else:
-        await edit_panel(c, "Главное меню Warden Team:", reply_markup=main_kb())
+        return await c.answer()
+    # Профиль и некоторые другие разделы подменяют фон на своё фото, отправляя новое
+    # сообщение (edit_panel умеет только менять подпись, а не картинку). Поэтому "Назад"
+    # в главное меню всегда пересоздаёт панель заново — это гарантированно возвращает
+    # фон main_menu.jpg, а не оставляет чужое фото висеть во всех следующих разделах.
+    await send_home(c.message, u)
+    try:
+        await c.message.delete()
+    except Exception:
+        log.debug("Не удалось удалить предыдущую панель", exc_info=True)
     await c.answer()
 
 @dp.callback_query(F.data == "profile")
@@ -368,7 +381,7 @@ async def profile(c: CallbackQuery):
                          (u["id"], u["current_link_id"])) if link else {"n": 0}
     mentor_name = ("@" + mentor["username"]) if mentor and mentor["username"] else (mentor["first_name"] if mentor else "Нету")
     link_text = link["url"] if link else "Нет ссылки"
-    number = str(link["id"]) if link else "Нет ссылки"
+    number = str(await link_position(link)) if link else "Нет ссылки"
     profile_balance = await calculated_withdrawable_balance(u)
     text = (f"Профиль {u['first_name']}:\nБаланс: ${profile_balance:.1f}\nЗалито лидов: {leads['n'] if link else 'Нет ссылки'}\n"
             f"Ваша ссылка: {number} — {link_text}\nМой наставник: {mentor_name}\nДолжность: {u['role']}\n\nИспользуй кнопки ниже 👇")
@@ -584,7 +597,8 @@ async def take_link(c: CallbackQuery):
         await edit_panel(c, "Свободных ссылок для этого oффepa нет. Обратитесь к администратору.", reply_markup=back_menu())
         return await c.answer()
     await notify_admins("взял ссылку", c.from_user.id, f"Ссылка #{link['id']} · Oффep ID {oid}")
-    await edit_panel(c, f"Вы успешно взяли ссылку!\nВаш номер: {link['id']}\nВаша ссылка: {link['url']}\n\nВы можете посмотреть свою ссылку в профиле в любой момент",
+    position = await link_position(link)
+    await edit_panel(c, f"Вы успешно взяли ссылку!\nВаш номер: {position}\nВаша ссылка: {link['url']}\n\nВы можете посмотреть свою ссылку в профиле в любой момент",
                            reply_markup=kb([[("В меню","home")]]))
     await c.answer()
 

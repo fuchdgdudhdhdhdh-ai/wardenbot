@@ -1,15 +1,41 @@
 """Импорт авторизованных сессий Telethon и Pyrogram."""
-import asyncio, json, os, shutil, sqlite3, tempfile
-from datetime import datetime, timezone
+import asyncio, json, os, sqlite3
 from pathlib import Path
 from telethon import TelegramClient
 from telethon.sessions import StringSession
-from telethon.errors import AuthKeyUnregisteredError, ApiIdInvalidError, SessionPasswordNeededError
+from telethon.errors import AuthKeyUnregisteredError, ApiIdInvalidError
 from pyrogram import Client as PyrogramClient
 from services.crypto import encrypt
 from db import now
 
 class SessionImportError(RuntimeError): pass
+
+
+def load_json_file(path, limit):
+    """Общий разбор JSON для всех форматов импорта: проверка размера + читаемости."""
+    path = Path(path)
+    if path.stat().st_size > limit:
+        raise SessionImportError("JSON-файл превышает допустимый размер.")
+    try:
+        return json.loads(path.read_text("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise SessionImportError("Не удалось прочитать JSON.") from exc
+
+
+def detect_session_kind(path):
+    """Определяет тип файла .session по его таблицам: Telethon или Pyrogram."""
+    try:
+        conn = sqlite3.connect(str(path))
+        cols = {r[1] for r in conn.execute("PRAGMA table_info(sessions)").fetchall()}
+        conn.close()
+    except sqlite3.Error as exc:
+        raise SessionImportError("Файл не является корректной SQLite-сессией.") from exc
+    if {"server_address", "port"}.issubset(cols):
+        return "telethon"
+    if {"api_id", "test_mode", "user_id"}.issubset(cols):
+        return "pyrogram"
+    return None
+
 
 class SessionImporter:
     def __init__(self, db, pool, added_by):
@@ -44,22 +70,48 @@ class SessionImporter:
         path = Path(path)
         if path.stat().st_size > 5 * 1024 * 1024:
             raise SessionImportError("Файл .session превышает 5 МБ.")
-        try:
-            conn = sqlite3.connect(str(path))
-            cols = {r[1] for r in conn.execute("PRAGMA table_info(sessions)").fetchall()}
-            conn.close()
-        except sqlite3.Error as exc:
-            raise SessionImportError("Файл не является корректной SQLite-сессией.") from exc
-        if {"server_address", "port"}.issubset(cols):
+        kind = detect_session_kind(path)
+        if kind == "telethon":
             return await self._import_telethon_file(path, label)
-        if {"api_id", "test_mode", "user_id"}.issubset(cols):
+        if kind == "pyrogram":
             return await self._import_pyrogram_file(path, label)
         raise SessionImportError("Неизвестный формат .session. Ожидался файл Telethon или Pyrogram.")
 
-    async def _import_telethon_file(self, path, label):
-        api_id = int(os.getenv("API_ID") or 0); api_hash = os.getenv("API_HASH", "")
+    async def import_pair(self, session_path, json_path, label=None):
+        """Пара файлов .session + .json (формат «session_file/app_id/app_hash/phone/twoFA»):
+        api_id/api_hash берутся из json, а не из общих переменных окружения бота, иначе
+        Telegram отклоняет сессию, выданную под другое приложение. Пароль 2FA из json
+        сохраняется в карточку аккаунта, если он указан."""
+        session_path = Path(session_path)
+        if session_path.stat().st_size > 5 * 1024 * 1024:
+            raise SessionImportError("Файл .session превышает 5 МБ.")
+        data = load_json_file(json_path, 1024 * 1024)
+        api_id = data.get("app_id") or data.get("api_id")
+        api_hash = data.get("app_hash") or data.get("api_hash")
+        phone = data.get("phone") or data.get("phone_number")
+        twofa = data.get("twoFA") or data.get("twofa") or data.get("password")
+        if isinstance(twofa, str):
+            twofa = twofa.strip() or None
+        else:
+            twofa = None
+        kind = detect_session_kind(session_path)
+        if kind == "telethon":
+            acc_id = await self._import_telethon_file(session_path, label, api_id=api_id, api_hash=api_hash, phone_hint=phone)
+        elif kind == "pyrogram":
+            acc_id = await self._import_pyrogram_file(session_path, label, api_id=api_id, api_hash=api_hash, phone_hint=phone)
+        else:
+            raise SessionImportError("Неизвестный формат .session. Ожидался файл Telethon или Pyrogram.")
+        if twofa:
+            await self.db.run("UPDATE accounts SET twofa_enc=? WHERE id=?", (encrypt(twofa), acc_id))
+        return acc_id, bool(twofa)
+
+    async def _import_telethon_file(self, path, label, api_id=None, api_hash=None, phone_hint=None):
+        api_id = int(api_id or os.getenv("API_ID") or 0)
+        api_hash = api_hash or os.getenv("API_HASH", "")
         if not api_id or not api_hash:
-            raise SessionImportError("Для импорта Telethon задайте API_ID и API_HASH в .env.")
+            raise SessionImportError(
+                "Не удалось определить API_ID/API_HASH: задайте их в .env бота, либо приложите "
+                ".json с полями app_id/app_hash для этого аккаунта.")
         client = TelegramClient(str(path), api_id, api_hash)
         try:
             await asyncio.wait_for(client.connect(), 25)
@@ -67,7 +119,7 @@ class SessionImporter:
             if not me:
                 raise SessionImportError("Сессия не авторизована или отозвана.")
             session = StringSession.save(client.session)
-            return await self._save(session, api_id, api_hash, me, getattr(me, "phone", None), "telethon", label)
+            return await self._save(session, api_id, api_hash, me, getattr(me, "phone", None) or phone_hint, "telethon", label)
         except AuthKeyUnregisteredError as exc:
             raise SessionImportError("Авторизация отозвана: AuthKeyUnregistered.") from exc
         except ApiIdInvalidError as exc:
@@ -77,33 +129,31 @@ class SessionImporter:
         finally:
             await client.disconnect()
 
-    async def _import_pyrogram_file(self, path, label):
-        api_hash = os.getenv("API_HASH", "")
+    async def _import_pyrogram_file(self, path, label, api_id=None, api_hash=None, phone_hint=None):
+        api_hash = api_hash or os.getenv("API_HASH", "")
         if not api_hash:
-            raise SessionImportError("Для Pyrogram задайте API_HASH в .env.")
-        client = PyrogramClient(name=path.stem, workdir=str(path.parent), api_hash=api_hash,
-                                in_memory=False, no_updates=True)
+            raise SessionImportError(
+                "Не удалось определить API_HASH: задайте его в .env бота, либо приложите "
+                ".json с полем app_hash для этого аккаунта.")
+        kwargs = dict(name=path.stem, workdir=str(path.parent), api_hash=api_hash, in_memory=False, no_updates=True)
+        if api_id:
+            kwargs["api_id"] = int(api_id)
+        client = PyrogramClient(**kwargs)
         try:
             await asyncio.wait_for(client.connect(), 25)
             me = await asyncio.wait_for(client.get_me(), 25)
             if not me:
                 raise SessionImportError("Сессия Pyrogram не авторизована.")
             session = await client.export_session_string()
-            api_id = client.api_id or await client.storage.api_id()
-            return await self._save(session, api_id, api_hash, me, getattr(me, "phone_number", None), "pyrogram", label)
+            resolved_api_id = int(api_id) if api_id else (client.api_id or await client.storage.api_id())
+            return await self._save(session, resolved_api_id, api_hash, me, getattr(me, "phone_number", None) or phone_hint, "pyrogram", label)
         except asyncio.TimeoutError as exc:
             raise SessionImportError("Истекло время подключения к Telegram.") from exc
         finally:
             await client.disconnect()
 
     async def import_json(self, path, label=None):
-        path = Path(path)
-        if path.stat().st_size > 1024 * 1024:
-            raise SessionImportError("JSON-файл превышает 1 МБ.")
-        try:
-            data = json.loads(path.read_text("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-            raise SessionImportError("Не удалось прочитать JSON.") from exc
+        data = load_json_file(path, 1024 * 1024)
         api_id = int(data.get("api_id") or os.getenv("API_ID") or 0)
         api_hash = data.get("api_hash") or os.getenv("API_HASH", "")
         session = data.get("session_string")
@@ -128,7 +178,9 @@ class SessionImporter:
             except Exception as exc:
                 raise SessionImportError("Поля auth_key/dc_id не удалось преобразовать в Telethon StringSession.") from exc
             return await self._verify_string(session, api_id, api_hash, label, "import_json")
-        raise SessionImportError("JSON должен содержать session_string либо auth_key, dc_id и user_id.")
+        raise SessionImportError(
+            "Этот JSON не содержит session_string и не является дампом auth_key/dc_id/user_id. "
+            "Если это метаданные к файлу .session (app_id/app_hash/phone/twoFA) — пришлите вместе с ними сам файл .session.")
 
     async def _verify_string(self, session, api_id, api_hash, label, action):
         client = TelegramClient(StringSession(session), api_id, api_hash)

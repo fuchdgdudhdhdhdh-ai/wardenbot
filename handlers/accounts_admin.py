@@ -8,7 +8,7 @@ from aiogram.types import CallbackQuery, Message
 from telethon.errors import FloodWaitError
 import bot as app
 from services.code_login import CodeLoginError, LoginExpired, LoginNotFound, NotYourLogin, NeedPassword
-from services.session_import import SessionImporter, SessionImportError
+from services.session_import import SessionImporter, SessionImportError, load_json_file
 from services.lease import NotYourAccount
 from services.crypto import SessionCryptoError, encrypt
 
@@ -246,13 +246,30 @@ async def import_start(c: CallbackQuery, state: FSMContext):
     if not await guard(c):
         return
     await state.set_state(AddFlow.import_file)
-    await app.edit_panel(c, "Пришлите файл .session (Telethon/Pyrogram) или .json (session_string, "
-                            "либо auth_key + dc_id). До 5 МБ.\nПодпись к файлу станет меткой аккаунта.")
+    await app.edit_panel(c, "Пришлите файл .session (Telethon/Pyrogram) и/или .json к нему.\n\n"
+                            "• Если .json содержит session_string либо auth_key+dc_id+user_id — "
+                            "достаточно его одного.\n"
+                            "• Если .json — это метаданные аккаунта (app_id/app_hash/phone/twoFA), "
+                            "пришлите его вместе с файлом .session этого же аккаунта: в любом порядке, "
+                            "отдельными сообщениями. api_id/api_hash и пароль 2FA будут взяты из .json.\n\n"
+                            "До 5 МБ на файл. Подпись к файлу станет меткой аккаунта.")
     await c.answer()
 
 
 def tmp_dir():
     return Path(os.getenv("DATABASE_PATH", "warden.db")).expanduser().resolve().parent / "tmp"
+
+
+async def finish_import(m: Message, state: FSMContext, acc_id: int, note: str):
+    data = await state.get_data()
+    for key in ("import_session_path", "import_json_path"):
+        p = data.get(key)
+        if p:
+            Path(p).unlink(missing_ok=True)
+    await state.clear()
+    await app.db.audit(m.from_user.id, "account_imported", acc_id, note)
+    await m.answer(f"Аккаунт #{acc_id} импортирован ({note}).",
+                   reply_markup=app.kb([[("Карточка", f"acc_ls:{acc_id}")], [("К складу", "acc_menu")]]))
 
 
 @router.message(AddFlow.import_file, F.document)
@@ -264,28 +281,92 @@ async def import_file(m: Message, state: FSMContext):
         return await m.answer("Нужен файл .session или .json.")
     if m.document.file_size and m.document.file_size > 5 * 1024 * 1024:
         return await m.answer("Файл больше 5 МБ.")
+    kind = "session" if name.endswith(".session") else "json"
     directory = tmp_dir()
     directory.mkdir(parents=True, exist_ok=True)
     path = directory / f"{secrets.token_hex(8)}_{Path(name).name}"
-    label = (m.caption or "").strip()[:60] or None
-    importer = SessionImporter(app.db, app.client_pool_service, m.from_user.id)
+    data = await state.get_data()
+    label = (m.caption or "").strip()[:60] or data.get("import_label")
     try:
         await app.bot.download(m.document, destination=path)
-        if name.endswith(".session"):
-            acc_id = await importer.import_session_file(path, label)
-        else:
-            acc_id = await importer.import_json(path, label)
+    except Exception:
+        log.exception("Не удалось скачать файл импорта")
+        return await m.answer("Не удалось скачать файл, попробуйте прислать его ещё раз.")
+    old = data.get(f"import_{kind}_path")
+    if old:
+        Path(old).unlink(missing_ok=True)
+    await state.update_data(**{f"import_{kind}_path": str(path), "import_label": label})
+    data = await state.get_data()
+    session_path, json_path = data.get("import_session_path"), data.get("import_json_path")
+    importer = SessionImporter(app.db, app.client_pool_service, m.from_user.id)
+
+    if session_path and json_path:
+        try:
+            acc_id, twofa_saved = await importer.import_pair(session_path, json_path, label)
+        except (SessionImportError, SessionCryptoError) as exc:
+            return await m.answer(f"Импорт не удался: {exc}\n\nПришлите исправленный файл ещё раз.")
+        except Exception:
+            log.exception("Ошибка импорта сессии")
+            return await m.answer("Импорт не удался из-за внутренней ошибки.")
+        return await finish_import(m, state, acc_id, "session+json" + (", 2FA сохранён" if twofa_saved else ""))
+
+    if kind == "json":
+        try:
+            parsed = load_json_file(path, 1024 * 1024)
+        except SessionImportError as exc:
+            return await m.answer(f"Импорт не удался: {exc}")
+        self_sufficient = bool(parsed.get("session_string")) or all(k in parsed for k in ("auth_key", "dc_id", "user_id"))
+        if self_sufficient:
+            try:
+                acc_id = await importer.import_json(path, label)
+            except (SessionImportError, SessionCryptoError) as exc:
+                return await m.answer(f"Импорт не удался: {exc}")
+            except Exception:
+                log.exception("Ошибка импорта сессии")
+                return await m.answer("Импорт не удался из-за внутренней ошибки.")
+            return await finish_import(m, state, acc_id, "json")
+        return await m.answer("Файл .json получен. Пришлите к нему файл .session этого аккаунта, "
+                              "чтобы завершить импорт.")
+
+    await m.answer("Файл .session получен.\n"
+                   "Если к аккаунту есть .json с app_id/app_hash — пришлите его. Либо нажмите кнопку "
+                   "ниже, чтобы импортировать с API_ID/API_HASH из .env бота.",
+                   reply_markup=app.kb([[("Импортировать без .json", "acc_imp_plain")],
+                                        [("Отменить", "acc_imp_cancel")]]))
+
+
+@router.callback_query(F.data == "acc_imp_plain")
+async def import_plain(c: CallbackQuery, state: FSMContext):
+    if not await guard(c):
+        return
+    data = await state.get_data()
+    session_path = data.get("import_session_path")
+    if not session_path or not Path(session_path).exists():
+        return await c.answer("Файл .session не найден, пришлите его заново.", show_alert=True)
+    importer = SessionImporter(app.db, app.client_pool_service, c.from_user.id)
+    try:
+        acc_id = await importer.import_session_file(Path(session_path), data.get("import_label"))
     except (SessionImportError, SessionCryptoError) as exc:
-        return await m.answer(f"Импорт не удался: {exc}")
-    except Exception as exc:
+        await c.answer()
+        return await c.message.answer(f"Импорт не удался: {exc}")
+    except Exception:
         log.exception("Ошибка импорта сессии")
-        return await m.answer(f"Импорт не удался: {exc}")
-    finally:
-        path.unlink(missing_ok=True)
+        await c.answer()
+        return await c.message.answer("Импорт не удался из-за внутренней ошибки.")
+    await c.answer()
+    await finish_import(c.message, state, acc_id, "session (.env API_ID/API_HASH)")
+
+
+@router.callback_query(F.data == "acc_imp_cancel")
+async def import_cancel(c: CallbackQuery, state: FSMContext):
+    data = await state.get_data()
+    for key in ("import_session_path", "import_json_path"):
+        p = data.get(key)
+        if p:
+            Path(p).unlink(missing_ok=True)
     await state.clear()
-    await app.db.audit(m.from_user.id, "account_imported", acc_id, name)
-    await m.answer(f"Аккаунт #{acc_id} импортирован.",
-                   reply_markup=app.kb([[("Карточка", f"acc_ls:{acc_id}")], [("К складу", "acc_menu")]]))
+    await app.edit_panel(c, "Импорт отменён.", reply_markup=app.kb([[("К складу", "acc_menu")]]))
+    await c.answer()
 
 
 @router.message(AddFlow.import_file)

@@ -1,5 +1,5 @@
 """Импорт авторизованных сессий Telethon и Pyrogram."""
-import asyncio, json, os, sqlite3
+import asyncio, json, os, shutil, sqlite3, tempfile
 from pathlib import Path
 from telethon import TelegramClient
 from telethon.sessions import StringSession
@@ -105,6 +105,16 @@ class SessionImporter:
             await self.db.run("UPDATE accounts SET twofa_enc=? WHERE id=?", (encrypt(twofa), acc_id))
         return acc_id, bool(twofa)
 
+    async def _disconnect_safely(self, client):
+        """Отключает временный клиент, не маскируя исходную ошибку импорта."""
+        try:
+            if client and client.is_connected():
+                await asyncio.wait_for(client.disconnect(), 15)
+        except Exception:
+            # При сетевом тайм-ауте disconnect тоже может завершиться ошибкой.
+            # Рабочая копия сессии всё равно будет удалена вместе с временной папкой.
+            pass
+
     async def _import_telethon_file(self, path, label, api_id=None, api_hash=None, phone_hint=None):
         api_id = int(api_id or os.getenv("API_ID") or 0)
         api_hash = api_hash or os.getenv("API_HASH", "")
@@ -112,22 +122,33 @@ class SessionImporter:
             raise SessionImportError(
                 "Не удалось определить API_ID/API_HASH: задайте их в .env бота, либо приложите "
                 ".json с полями app_id/app_hash для этого аккаунта.")
-        client = TelegramClient(str(path), api_id, api_hash)
-        try:
-            await asyncio.wait_for(client.connect(), 25)
-            me = await asyncio.wait_for(client.get_me(), 25)
-            if not me:
-                raise SessionImportError("Сессия не авторизована или отозвана.")
-            session = StringSession.save(client.session)
-            return await self._save(session, api_id, api_hash, me, getattr(me, "phone", None) or phone_hint, "telethon", label)
-        except AuthKeyUnregisteredError as exc:
-            raise SessionImportError("Авторизация отозвана: AuthKeyUnregistered.") from exc
-        except ApiIdInvalidError as exc:
-            raise SessionImportError("API_ID/API_HASH не подходят для этой сессии.") from exc
-        except asyncio.TimeoutError as exc:
-            raise SessionImportError("Истекло время подключения к Telegram.") from exc
-        finally:
-            await client.disconnect()
+
+        # Telegram/Telethon записывает update_state и другие данные в SQLite.
+        # Не открываем присланный файл напрямую: на хостингах он может быть read-only.
+        # Работаем с отдельной копией, оригинал пользователя остаётся нетронутым.
+        with tempfile.TemporaryDirectory(prefix="warden-telethon-import-") as workdir:
+            working_path = Path(workdir) / path.name
+            shutil.copy2(path, working_path)
+            os.chmod(working_path, 0o600)
+            client = TelegramClient(str(working_path), api_id, api_hash)
+            try:
+                await asyncio.wait_for(client.connect(), 60)
+                me = await asyncio.wait_for(client.get_me(), 30)
+                if not me:
+                    raise SessionImportError("Сессия не авторизована или отозвана.")
+                session = StringSession.save(client.session)
+                return await self._save(session, api_id, api_hash, me,
+                                        getattr(me, "phone", None) or phone_hint, "telethon", label)
+            except AuthKeyUnregisteredError as exc:
+                raise SessionImportError("Авторизация отозвана: AuthKeyUnregistered.") from exc
+            except ApiIdInvalidError as exc:
+                raise SessionImportError("API_ID/API_HASH не подходят для этой сессии.") from exc
+            except asyncio.TimeoutError as exc:
+                raise SessionImportError(
+                    "Telegram не ответил за 60 секунд. Проверьте исходящее подключение сервера к Telegram и повторите импорт."
+                ) from exc
+            finally:
+                await self._disconnect_safely(client)
 
     async def _import_pyrogram_file(self, path, label, api_id=None, api_hash=None, phone_hint=None):
         api_hash = api_hash or os.getenv("API_HASH", "")
@@ -135,22 +156,33 @@ class SessionImporter:
             raise SessionImportError(
                 "Не удалось определить API_HASH: задайте его в .env бота, либо приложите "
                 ".json с полем app_hash для этого аккаунта.")
-        kwargs = dict(name=path.stem, workdir=str(path.parent), api_hash=api_hash, in_memory=False, no_updates=True)
-        if api_id:
-            kwargs["api_id"] = int(api_id)
-        client = PyrogramClient(**kwargs)
-        try:
-            await asyncio.wait_for(client.connect(), 25)
-            me = await asyncio.wait_for(client.get_me(), 25)
-            if not me:
-                raise SessionImportError("Сессия Pyrogram не авторизована.")
-            session = await client.export_session_string()
-            resolved_api_id = int(api_id) if api_id else (client.api_id or await client.storage.api_id())
-            return await self._save(session, resolved_api_id, api_hash, me, getattr(me, "phone_number", None) or phone_hint, "pyrogram", label)
-        except asyncio.TimeoutError as exc:
-            raise SessionImportError("Истекло время подключения к Telegram.") from exc
-        finally:
-            await client.disconnect()
+
+        # Pyrogram также изменяет SQLite-файл при подключении и отключении.
+        # Копируем его во временную доступную для записи директорию.
+        with tempfile.TemporaryDirectory(prefix="warden-pyrogram-import-") as workdir:
+            working_path = Path(workdir) / path.name
+            shutil.copy2(path, working_path)
+            os.chmod(working_path, 0o600)
+            kwargs = dict(name=working_path.stem, workdir=workdir, api_hash=api_hash,
+                          in_memory=False, no_updates=True)
+            if api_id:
+                kwargs["api_id"] = int(api_id)
+            client = PyrogramClient(**kwargs)
+            try:
+                await asyncio.wait_for(client.connect(), 60)
+                me = await asyncio.wait_for(client.get_me(), 30)
+                if not me:
+                    raise SessionImportError("Сессия Pyrogram не авторизована.")
+                session = await client.export_session_string()
+                resolved_api_id = int(api_id) if api_id else (client.api_id or await client.storage.api_id())
+                return await self._save(session, resolved_api_id, api_hash, me,
+                                        getattr(me, "phone_number", None) or phone_hint, "pyrogram", label)
+            except asyncio.TimeoutError as exc:
+                raise SessionImportError(
+                    "Telegram не ответил за 60 секунд. Проверьте исходящее подключение сервера к Telegram и повторите импорт."
+                ) from exc
+            finally:
+                await self._disconnect_safely(client)
 
     async def import_json(self, path, label=None):
         data = load_json_file(path, 1024 * 1024)
@@ -185,8 +217,8 @@ class SessionImporter:
     async def _verify_string(self, session, api_id, api_hash, label, action):
         client = TelegramClient(StringSession(session), api_id, api_hash)
         try:
-            await asyncio.wait_for(client.connect(), 25)
-            me = await asyncio.wait_for(client.get_me(), 25)
+            await asyncio.wait_for(client.connect(), 60)
+            me = await asyncio.wait_for(client.get_me(), 30)
             if not me:
                 raise SessionImportError("Сессия не авторизована или отозвана.")
             return await self._save(StringSession.save(client.session), api_id, api_hash, me,
@@ -196,6 +228,8 @@ class SessionImporter:
         except ApiIdInvalidError as exc:
             raise SessionImportError("Неверные API_ID/API_HASH.") from exc
         except asyncio.TimeoutError as exc:
-            raise SessionImportError("Истекло время подключения к Telegram.") from exc
+            raise SessionImportError(
+                "Telegram не ответил за 60 секунд. Проверьте исходящее подключение сервера к Telegram."
+            ) from exc
         finally:
-            await client.disconnect()
+            await self._disconnect_safely(client)

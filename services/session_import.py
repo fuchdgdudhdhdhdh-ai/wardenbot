@@ -60,7 +60,12 @@ class SessionImporter:
                    added_by=excluded.added_by,client_type=excluded.client_type""",
             (label or f"Аккаунт {me.id}", int(api_id), api_hash, encrypt(session_string), phone,
              int(me.id), username, self.added_by, client_type, now()))
+        # Invalidate again after persisting the new session. The monitor can
+        # reconnect in the gap between the first disconnect and this UPSERT;
+        # without this second eviction, ClientPool may keep that stale client
+        # indefinitely because it only checks is_connected().
         row = await self.db.one("SELECT id FROM accounts WHERE tg_user_id=?", (int(me.id),))
+        await self.pool.disconnect(row["id"])
         await self.db.run(
             "INSERT INTO account_events(account_id,user_id,action,detail,created_at) VALUES(?,?,?,?,?)",
             (row["id"], self.added_by, action, f"Импортирован {client_type}; tg_user_id={me.id}", now()))
